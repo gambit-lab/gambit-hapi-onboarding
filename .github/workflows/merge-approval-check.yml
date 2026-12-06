@@ -1,0 +1,168 @@
+name: Merge approval check
+run-name: "${{ github.event_name == 'pull_request_target' && format('Approval check: PR #{0}', github.event.pull_request.number) || 'Daily list of unreviewed bypass merges' }}"
+
+# The Change Management Policy lets Nir and Yonatan merge to main without an approval, for
+# emergencies only, and requires another engineer to review each such merge within 2
+# business days. This workflow makes those merges visible:
+#
+# - On every PR merged into main with no standing approval from someone other than its
+#   author, it labels the PR `merged-without-approval` and comments with what is owed.
+# - Daily (and on demand), it finds those PRs, marks the ones that are done as
+#   `post-merge-reviewed`, and keeps one tracking issue listing the rest that are past
+#   2 business days. The issue closes itself when the list is empty.
+#
+# A PR is done when its description has a line starting "Emergency:" and it has a comment
+# starting "Post-merge review:" from someone who is neither its author nor the person who
+# merged it (GitHub doesn't accept approvals on a merged PR).
+#
+# Direct pushes to main aren't covered because the ruleset only lets people bypass through
+# a pull request; only the release app may push directly.
+#
+# pull_request_target runs this file from main with no PR code checked out, so a PR can't
+# change it. PR titles and bodies are untrusted and are only ever read through jq.
+
+on:
+  pull_request_target:
+    types: [closed]
+  schedule:
+    - cron: "0 7 * * 1-5" # weekdays 07:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: merge-approval-check-${{ github.event.pull_request.number || 'daily' }}
+
+env:
+  FLAG_LABEL: merged-without-approval
+  DONE_LABEL: post-merge-reviewed
+  ISSUE_TITLE: "Merges to main without approval, not yet reviewed"
+
+jobs:
+  flag:
+    if: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.merged && github.event.pull_request.base.ref == 'main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Flag the PR if it merged without an approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          author=$(jq -r '.pull_request.user.login' "$GITHUB_EVENT_PATH")
+          merged_at=$(jq -r '.pull_request.merged_at' "$GITHUB_EVENT_PATH")
+          merged_by=$(jq -r '.pull_request.merged_by.login // "unknown"' "$GITHUB_EVENT_PATH")
+
+          # Each reviewer's latest decisive review before the merge counts, as GitHub does:
+          # an approval later dismissed or followed by "changes requested" doesn't.
+          approvals=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/reviews" --jq '.[]' \
+            | jq -s --arg author "$author" --arg merged_at "$merged_at" '
+                [.[] | select(.user.login != $author and .submitted_at <= $merged_at
+                              and (.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED"))]
+                | group_by(.user.login) | map(max_by(.submitted_at))
+                | map(select(.state == "APPROVED")) | length')
+          echo "PR #$NUMBER by $author, merged by $merged_by at $merged_at: $approvals standing approval(s) from others"
+          if [ "$approvals" -gt 0 ]; then
+            echo "Approved before merge. Nothing to flag."
+            exit 0
+          fi
+
+          if jq -e '(.pull_request.body // "") | test("(?im)^\\s*Emergency:")' "$GITHUB_EVENT_PATH" >/dev/null; then
+            reason_line="The PR states an emergency reason."
+          else
+            reason_line="**The PR doesn't state a reason.** Add a line starting with \`Emergency:\` to the description saying why it couldn't wait for an approval."
+          fi
+
+          gh label create "$FLAG_LABEL" --repo "$GITHUB_REPOSITORY" --color B60205 \
+            --description "Merged to main without an approval; needs a post-merge review" 2>/dev/null || true
+          gh label create "$DONE_LABEL" --repo "$GITHUB_REPOSITORY" --color 0E8A16 \
+            --description "Merged without approval; post-merge review recorded" 2>/dev/null || true
+          gh pr edit "$NUMBER" --repo "$GITHUB_REPOSITORY" --add-label "$FLAG_LABEL"
+
+          cat > "$RUNNER_TEMP/comment.md" <<EOF
+          This PR was merged to main by $merged_by **without an approving review** (the emergency bypass in the Change Management Policy).
+
+          $reason_line
+
+          **What's owed within 2 business days:** someone other than $author and $merged_by reviews the change and records it as a comment on this PR starting with \`Post-merge review:\`, naming any follow-up. Problems found become a new PR.
+
+          Until both are done, this PR stays on the daily list of unreviewed bypass merges.
+          EOF
+          gh pr comment "$NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/comment.md"
+          echo "Flagged PR #$NUMBER."
+
+  daily:
+    if: ${{ github.event_name != 'pull_request_target' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Mark finished bypass merges and list the rest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rows=""
+          count=0
+          for number in $(gh pr list --repo "$GITHUB_REPOSITORY" --state merged --label "$FLAG_LABEL" \
+              --limit 200 --json number --jq '.[].number'); do
+            pr=$(gh pr view "$number" --repo "$GITHUB_REPOSITORY" --json author,body,mergedAt,mergedBy,title,url)
+            author=$(jq -r '.author.login' <<<"$pr")
+            merged_by=$(jq -r '.mergedBy.login // ""' <<<"$pr")
+            has_reason=$(jq '(.body // "") | test("(?im)^\\s*Emergency:")' <<<"$pr")
+            # A post-merge review can be a plain comment or a review submitted
+            # through "Review changes"; read both.
+            reviewed=$( { gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$number/comments" --jq '.[]'
+                          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$number/reviews" --jq '.[]'; } \
+              | jq -s --arg author "$author" --arg merged_by "$merged_by" '
+                  [.[] | select(.user.login != $author and .user.login != $merged_by
+                                and ((.body // "") | test("(?im)^\\s*Post-merge review:")))] | length')
+            if [ "$reviewed" -gt 0 ] && [ "$has_reason" = "true" ]; then
+              gh pr edit "$number" --repo "$GITHUB_REPOSITORY" --remove-label "$FLAG_LABEL" --add-label "$DONE_LABEL"
+              echo "PR #$number: reason and post-merge review found, marked $DONE_LABEL"
+              continue
+            fi
+            merged_at=$(jq -r '.mergedAt' <<<"$pr")
+            # Business days between the merge and now (Mon-Fri, UTC).
+            days=$(python3 -c 'import sys,datetime as d
+          m=d.datetime.fromisoformat(sys.argv[1].replace("Z","+00:00")).date(); t=d.datetime.now(d.timezone.utc).date()
+          print(sum(1 for i in range((t-m).days) if (m+d.timedelta(days=i+1)).weekday()<5))' "$merged_at")
+            missing=""
+            [ "$has_reason" = "true" ] || missing="reason"
+            [ "$reviewed" -gt 0 ] || missing="${missing:+$missing, }review"
+            echo "PR #$number: missing $missing, $days business day(s) since merge"
+            if [ "$days" -ge 2 ]; then
+              # Break "@name" in titles so the tracking issue doesn't notify anyone.
+              line=$(jq -r --arg missing "$missing" '"| [#\(.url | split("/") | last)](\(.url)) | \(.title | gsub("\\|"; "/") | gsub("@"; "@​")) | \(.author.login) | \(.mergedBy.login // "unknown") | \(.mergedAt[0:10]) | \($missing) |"' <<<"$pr")
+              rows="$rows$line"$'\n'
+              count=$((count + 1))
+            fi
+          done
+
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$ISSUE_TITLE\" in:title" \
+            --json number,title --jq "[.[] | select(.title == \"$ISSUE_TITLE\")][0].number // empty")
+          if [ "$count" -eq 0 ]; then
+            echo "No bypass merge is past its 2-business-day review."
+            if [ -n "$existing" ]; then
+              gh issue close "$existing" --repo "$GITHUB_REPOSITORY" --comment "All bypass merges now have a reason and a post-merge review."
+            fi
+            exit 0
+          fi
+
+          body=$(printf '%s\n\n%s\n\n%s\n%s\n%s\n\n%s\n' \
+            "$count PR(s) merged to main without an approval are past the 2-business-day deadline (Change Management Policy, Approval bypass)." \
+            "For each one: add a line starting \`Emergency:\` to the description if it's missing, and have someone other than the author and the merger comment starting \`Post-merge review:\`. This list updates every weekday." \
+            "| PR | Title | Author | Merged by | Merged | Missing |" \
+            "|---|---|---|---|---|---|" \
+            "${rows%$'\n'}" \
+            "Updated $(date -u +%Y-%m-%d) by the merge-approval-check workflow.")
+          if [ -n "$existing" ]; then
+            gh issue edit "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+            echo "Updated issue #$existing with $count PR(s)."
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" --body "$body"
+            echo "Opened the tracking issue with $count PR(s)."
+          fi
